@@ -113,7 +113,12 @@ class MovieBoxProvider : MainAPI() {
         val json = apiJson(SEARCH_PATH, isPost = true, body = body)?.first ?: return null
         val data = json.optJSONObject("data") ?: return null
         val (items, hasMore) = parseList(data)
-        return newSearchResponseList(items, hasMore)
+        val terms = query.lowercase()
+            .split(Regex("[^\\p{L}\\p{N}]+"))
+            .filter { it.length >= 2 }
+            .ifEmpty { listOf(query.lowercase().trim()) }
+        val matches = items.filter { matchesQuery(it.name, terms) }
+        return newSearchResponseList(matches, hasMore)
     }
 
     // ============================== Details ==============================
@@ -541,6 +546,15 @@ class MovieBoxProvider : MainAPI() {
             "ukr" -> "Ukrainian"
             else -> name.replaceFirstChar { it.uppercase() }
         }
+
+    /**
+     * MovieBox pads search results with trending titles (Turok next to Black
+     * Clover), so a card only stays when every query word is in its title.
+     */
+    private fun matchesQuery(title: String, terms: List<String>): Boolean {
+        val normalized = title.lowercase().replace(Regex("[^\\p{L}\\p{N}]+"), " ").trim()
+        return terms.all { normalized.contains(it) }
+    }
 
     /** Removes the "[Hindi]" style tags so the entry page shows a clean title. */
     private fun stripLanguageTags(title: String): String {
