@@ -43,8 +43,10 @@ class MovieBoxPlugin : Plugin() {
     private fun showSettings(context: Context, prefs: SharedPreferences) {
         lateinit var mainDialog: AlertDialog
         lateinit var manageDialog: AlertDialog
+        lateinit var hostDialog: AlertDialog
         lateinit var openMain: () -> Unit
         lateinit var openManage: () -> Unit
+        lateinit var openHost: () -> Unit
 
         openMain = {
             mainDialog = AlertDialog.Builder(context)
@@ -53,6 +55,9 @@ class MovieBoxPlugin : Plugin() {
                     openManage()
                 }, {
                     mainDialog.dismiss()
+                }, {
+                    mainDialog.dismiss()
+                    openHost()
                 }))
                 .create()
             mainDialog.setOnShowListener {
@@ -63,6 +68,25 @@ class MovieBoxPlugin : Plugin() {
             }
             mainDialog.show()
             mainDialog.window?.setLayout(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+        }
+        openHost = {
+            hostDialog = AlertDialog.Builder(context)
+                .setView(buildHostPanel(context, prefs, {
+                    hostDialog.dismiss()
+                    openMain()
+                }))
+                .create()
+            hostDialog.setOnShowListener {
+                hostDialog.window?.setLayout(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                )
+            }
+            hostDialog.show()
+            hostDialog.window?.setLayout(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT,
             )
@@ -101,6 +125,7 @@ class MovieBoxPlugin : Plugin() {
         prefs: SharedPreferences,
         openManage: () -> Unit,
         close: () -> Unit,
+        openHost: () -> Unit,
     ): View {
         val root = panelLayout(context)
         val half = (context.resources.displayMetrics.density * 28).toInt()
@@ -140,7 +165,7 @@ class MovieBoxPlugin : Plugin() {
             ?: MovieBoxProvider.hostOptions.firstOrNull()?.first
             ?: "Default"
         body.addView(cardRow(context, "\uD83C\uDF10", "API Host", "Current: $host") {
-            showApiHosts(context, prefs)
+            openHost()
         })
 
         body.addView(sectionLabel(context, "Home Sections"))
@@ -313,22 +338,99 @@ class MovieBoxPlugin : Plugin() {
 
     // ============================== Host picker ==============================
 
-    private fun showApiHosts(context: Context, prefs: SharedPreferences) {
-        val options = MovieBoxProvider.hostOptions
-        val selected = options.indexOfFirst {
-            it.second.equals(MovieBoxProvider.preferredHost, ignoreCase = true)
-        }.coerceAtLeast(0)
+    private fun buildHostPanel(
+        context: Context,
+        prefs: SharedPreferences,
+        onBack: () -> Unit,
+    ): View {
+        val density = context.resources.displayMetrics.density
+        fun dp(value: Int) = (value * density).toInt()
 
-        AlertDialog.Builder(context)
-            .setTitle("API host")
-            .setSingleChoiceItems(options.map { it.first }.toTypedArray(), selected) { dialog, which ->
-                val value = options[which].second
-                prefs.edit().putString(KEY_HOST, value).apply()
-                MovieBoxProvider.preferredHost = value
-                dialog.dismiss()
+        val options = MovieBoxProvider.hostOptions
+        var selected = MovieBoxProvider.preferredHost
+            .takeIf { it.isNotBlank() }
+            ?: options.firstOrNull()?.second.orEmpty()
+
+        val root = panelLayout(context)
+        val header = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(18), dp(20), dp(6))
+        }
+        header.addView(TextView(context).apply {
+            text = "\u2039"
+            textSize = 30f
+            setTextColor(TEXT)
+            setPadding(dp(8), 0, dp(12), dp(4))
+            isClickable = true
+            setOnClickListener { onBack() }
+        })
+        header.addView(TextView(context).apply {
+            text = "Select API Host"
+            textSize = 20f
+            setTextColor(TEXT)
+            typeface = Typeface.DEFAULT_BOLD
+        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        header.addView(TextView(context).apply {
+            text = "\u2713 Save"
+            textSize = 15f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            background = rounded(ACCENT, 22)
+            setPadding(dp(20), dp(9), dp(20), dp(9))
+            isClickable = true
+            setOnClickListener { onBack() }
+        })
+        root.addView(header)
+
+        root.addView(TextView(context).apply {
+            text = "Select the MovieBox API host \u2014 applies immediately."
+            textSize = 13f
+            setTextColor(MUTED)
+            setPadding(dp(24), 0, dp(24), dp(8))
+        })
+
+        val scroll = ScrollView(context)
+        val list = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(24), 0, dp(24), dp(8))
+        }
+        scroll.addView(list)
+        root.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
+
+        fun render() {
+            list.removeAllViews()
+            options.forEach { (label, url) ->
+                val isSelected = url == selected
+                val row = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(4), dp(14), dp(4), dp(14))
+                    isClickable = true
+                    setOnClickListener {
+                        selected = url
+                        prefs.edit().putString(KEY_HOST, url).apply()
+                        MovieBoxProvider.preferredHost = url
+                        render()
+                    }
+                }
+                row.addView(TextView(context).apply {
+                    text = if (isSelected) "\u25C9" else "\u25CB"
+                    textSize = 22f
+                    setTextColor(if (isSelected) ACCENT else MUTED)
+                }, LinearLayout.LayoutParams(dp(40), dp(40)))
+                row.addView(TextView(context).apply {
+                    text = label
+                    textSize = 17f
+                    setTextColor(TEXT)
+                    setPadding(dp(8), 0, 0, 0)
+                }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                list.addView(row)
             }
-            .setNegativeButton("Cancel", null)
-            .show()
+        }
+        render()
+        return root
     }
 
     // ============================== Small view helpers ==============================

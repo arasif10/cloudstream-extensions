@@ -947,13 +947,14 @@ class MovieBoxProvider : MainAPI() {
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
         private val API_HOSTS = listOf(
-            "https://api3.aoneroom.com",
+            "https://apig.inmoviebox.com",
+            "https://apii.inmoviebox.com",
+            "https://api7.aoneroom.com",
             "https://api6.aoneroom.com",
             "https://api5.aoneroom.com",
             "https://api4.aoneroom.com",
             "https://api4sg.aoneroom.com",
-            "https://netfilm.world",
-            "https://h5-api.aoneroom.com",
+            "https://api3.aoneroom.com",
         )
 
         /** Puts the host chosen in settings before the fallback order. */
