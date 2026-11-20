@@ -314,10 +314,11 @@ class MovieBoxProvider : MainAPI() {
                         source = name,
                         name = "$name ${resolution}P ($language)",
                         url = url,
-                        type = if (url.contains(".m3u8", ignoreCase = true)) {
-                            ExtractorLinkType.M3U8
-                        } else {
-                            ExtractorLinkType.VIDEO
+                        type = when {
+                            stream.optString("format").equals("DASH", ignoreCase = true) ||
+                                url.contains(".mpd", ignoreCase = true) -> ExtractorLinkType.DASH
+                            url.contains(".m3u8", ignoreCase = true) -> ExtractorLinkType.M3U8
+                            else -> ExtractorLinkType.VIDEO
                         },
                     ) {
                         referer = STREAM_REFERER
