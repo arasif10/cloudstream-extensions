@@ -631,17 +631,12 @@ class MovieBoxProvider : MainAPI() {
 
     private fun languageRank(language: String): Int {
         val name = language.trim().lowercase()
-        if (name.isEmpty()) return LANGUAGE_PRIORITY.size + 1
-        val preferred = preferredLanguage.trim().lowercase()
-        if (preferred.isNotEmpty() &&
-            (name == preferred || name.startsWith("$preferred ") || name.contains(preferred))
-        ) {
-            return -1
-        }
-        val index = LANGUAGE_PRIORITY.indexOfFirst {
+        val order = orderedLanguages()
+        if (name.isEmpty()) return order.size + 1
+        val index = order.indexOfFirst {
             name == it || name.startsWith("$it ") || name.contains(it)
         }
-        return if (index >= 0) index else LANGUAGE_PRIORITY.size + 1
+        return if (index >= 0) index else order.size + 1
     }
 
     // ============================== Cinemeta metadata ==============================
@@ -997,9 +992,17 @@ class MovieBoxProvider : MainAPI() {
             "zulu",
         )
 
-        /** Set from the plugin settings screen; empty keeps the default order. */
+        /** User priority order of audio language values; empty uses defaults. */
         @Volatile
-        var preferredLanguage: String = ""
+        var languageOrder: List<String> = emptyList()
+
+        /** Audio language values in their default priority order. */
+        val defaultLanguageOrder: List<String>
+            get() = audioOptions.drop(1).map { it.second }
+
+        /** Current priority order, falling back to the default list. */
+        fun orderedLanguages(): List<String> =
+            languageOrder.ifEmpty { defaultLanguageOrder }
 
         /** Preferred API host from settings; empty uses the built-in order. */
         @Volatile
@@ -1098,16 +1101,6 @@ class MovieBoxProvider : MainAPI() {
             "Thai" to "thai",
             "Vietnamese" to "vietnamese",
             "Filipino" to "filipino",
-        )
-
-        /**
-         * Default priority: Hindi first matches this catalogue's main dub
-         * language; the rest follow the order the card lists them in.
-         */
-        private val LANGUAGE_PRIORITY = listOf(
-            "hindi", "english", "original", "tamil", "telugu", "malayalam", "kannada",
-            "bengali", "punjabi", "urdu", "french", "spanish", "portuguese", "russian",
-            "arabic", "indonesian", "tagalog",
         )
 
         private val dubCache = ConcurrentHashMap<String, List<String>>()

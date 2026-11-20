@@ -28,7 +28,16 @@ class MovieBoxPlugin : Plugin() {
     }
 
     private fun loadPreferences(prefs: SharedPreferences) {
-        MovieBoxProvider.preferredLanguage = prefs.getString(KEY_LANGUAGE, "").orEmpty()
+        val savedLanguages = prefs.getString(KEY_LANGUAGES, "").orEmpty()
+            .split(",")
+            .filter { it.isNotBlank() }
+        val legacy = prefs.getString(KEY_LANGUAGE, "").orEmpty()
+        MovieBoxProvider.languageOrder = when {
+            savedLanguages.isNotEmpty() -> savedLanguages
+            legacy.isNotBlank() -> listOf(legacy) +
+                MovieBoxProvider.defaultLanguageOrder.filter { it != legacy }
+            else -> emptyList()
+        }
         MovieBoxProvider.preferredHost = prefs.getString(KEY_HOST, "").orEmpty()
         MovieBoxProvider.hiddenSections = prefs.getString(KEY_SECTIONS, "").orEmpty()
             .split(",")
@@ -45,9 +54,11 @@ class MovieBoxPlugin : Plugin() {
         lateinit var mainDialog: AlertDialog
         lateinit var manageDialog: AlertDialog
         lateinit var hostDialog: AlertDialog
+        lateinit var languageDialog: AlertDialog
         lateinit var openMain: () -> Unit
         lateinit var openManage: () -> Unit
         lateinit var openHost: () -> Unit
+        lateinit var openLanguages: () -> Unit
 
         val width = (context.resources.displayMetrics.widthPixels * 0.92f).toInt()
         openMain = {
@@ -60,6 +71,9 @@ class MovieBoxPlugin : Plugin() {
                 }, {
                     mainDialog.dismiss()
                     openHost()
+                }, {
+                    mainDialog.dismiss()
+                    openLanguages()
                 }))
                 .create()
             mainDialog.setOnShowListener {
@@ -84,6 +98,26 @@ class MovieBoxPlugin : Plugin() {
             hostDialog.show()
             hostDialog.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
             hostDialog.window?.setLayout(width, ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
+        openLanguages = {
+            languageDialog = AlertDialog.Builder(context)
+                .setView(buildLanguagePanel(context, prefs, {
+                    languageDialog.dismiss()
+                    openMain()
+                }, {
+                    loadPreferences(prefs)
+                    languageDialog.dismiss()
+                    openMain()
+                }))
+                .create()
+            val height = (context.resources.displayMetrics.heightPixels * 0.85f).toInt()
+            languageDialog.setOnShowListener {
+                languageDialog.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+                languageDialog.window?.setLayout(width, height)
+            }
+            languageDialog.show()
+            languageDialog.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            languageDialog.window?.setLayout(width, height)
         }
         openManage = {
             manageDialog = AlertDialog.Builder(context)
@@ -117,6 +151,7 @@ class MovieBoxPlugin : Plugin() {
         openManage: () -> Unit,
         close: () -> Unit,
         openHost: () -> Unit,
+        openLanguages: () -> Unit,
     ): View {
         val root = panelLayout(context)
         val half = (context.resources.displayMetrics.density * 28).toInt()
@@ -169,6 +204,21 @@ class MovieBoxPlugin : Plugin() {
             "Reorder and show/hide home sections",
         ) {
             openManage()
+        })
+
+        body.addView(sectionLabel(context, "Audio Languages"))
+        val topLanguages = MovieBoxProvider.audioOptions
+            .drop(1)
+            .firstOrNull { it.second == MovieBoxProvider.orderedLanguages().firstOrNull() }
+            ?.first
+            ?: "Hindi"
+        body.addView(cardRow(
+            context,
+            "\uD83C\uDFA7",
+            "Language Priority",
+            "$topLanguages first \u00b7 reorder audio languages",
+        ) {
+            openLanguages()
         })
         return root
     }
@@ -302,6 +352,139 @@ class MovieBoxPlugin : Plugin() {
                     .apply()
                 MovieBoxProvider.sectionOrder = order.map { it.first }
                 MovieBoxProvider.hiddenSections = hidden
+                onSaved()
+            }
+        })
+        root.addView(actions)
+        return root
+    }
+
+    // ============================== Language priority ==============================
+
+    private fun buildLanguagePanel(
+        context: Context,
+        prefs: SharedPreferences,
+        onBack: () -> Unit,
+        onSaved: () -> Unit,
+    ): View {
+        val density = context.resources.displayMetrics.density
+        fun dp(value: Int) = (value * density).toInt()
+
+        val labels = MovieBoxProvider.audioOptions.drop(1).associate { it.second to it.first }
+        fun labelOf(value: String): String =
+            labels[value] ?: value.replaceFirstChar { it.uppercase() }
+
+        val order = MovieBoxProvider.orderedLanguages()
+            .map { labelOf(it) to it }
+            .toMutableList()
+
+        val root = panelLayout(context)
+        val header = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(18), dp(20), dp(6))
+        }
+        header.addView(TextView(context).apply {
+            text = "\u2039"
+            textSize = 30f
+            setTextColor(TEXT)
+            setPadding(dp(8), 0, dp(12), dp(4))
+            isClickable = true
+            setOnClickListener { onBack() }
+        })
+        header.addView(TextView(context).apply {
+            text = "Audio Language Priority"
+            textSize = 20f
+            setTextColor(TEXT)
+            typeface = Typeface.DEFAULT_BOLD
+        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        root.addView(header)
+
+        root.addView(TextView(context).apply {
+            text = "Use the arrows to reorder. The first language is preferred on cards and in playback."
+            textSize = 12f
+            setTextColor(MUTED)
+            setPadding(dp(24), 0, dp(24), dp(10))
+        })
+
+        val scroll = ScrollView(context)
+        val list = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), 0, dp(16), dp(8))
+        }
+        scroll.addView(list)
+        root.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
+
+        fun render() {
+            list.removeAllViews()
+            order.forEachIndexed { index, language ->
+                val row = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(16), dp(8), dp(8), dp(8))
+                }
+                row.addView(TextView(context).apply {
+                    text = "${index + 1}."
+                    textSize = 13f
+                    setTextColor(MUTED)
+                }, LinearLayout.LayoutParams(dp(34), ViewGroup.LayoutParams.WRAP_CONTENT))
+                row.addView(TextView(context).apply {
+                    text = language.first
+                    textSize = 15f
+                    setTextColor(TEXT)
+                }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                row.addView(arrow(context, "\u25B2", index > 0) {
+                    if (index > 0) {
+                        val item = order.removeAt(index)
+                        order.add(index - 1, item)
+                        render()
+                    }
+                })
+                row.addView(arrow(context, "\u25BC", index < order.lastIndex) {
+                    if (index < order.lastIndex) {
+                        val item = order.removeAt(index)
+                        order.add(index + 1, item)
+                        render()
+                    }
+                })
+                list.addView(row)
+                list.addView(View(context).apply {
+                    setBackgroundColor(DIVIDER)
+                }, LinearLayout.LayoutParams(-1, 1))
+            }
+        }
+        render()
+
+        val actions = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(24), dp(10), dp(24), dp(24))
+        }
+        actions.addView(TextView(context).apply {
+            text = "Reset to Default"
+            textSize = 14f
+            setTextColor(MUTED)
+            setPadding(0, dp(12), 0, dp(12))
+            isClickable = true
+            setOnClickListener {
+                order.clear()
+                order.addAll(MovieBoxProvider.defaultLanguageOrder.map { labelOf(it) to it })
+                render()
+            }
+        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        actions.addView(TextView(context).apply {
+            text = "Save"
+            textSize = 15f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            background = rounded(ACCENT, 22)
+            setPadding(dp(32), dp(10), dp(32), dp(10))
+            isClickable = true
+            setOnClickListener {
+                val values = order.map { it.second }
+                prefs.edit().putString(KEY_LANGUAGES, values.joinToString(",")).apply()
+                MovieBoxProvider.languageOrder = values
                 onSaved()
             }
         })
@@ -498,6 +681,7 @@ class MovieBoxPlugin : Plugin() {
         const val KEY_HOST = "preferred_host"
         const val KEY_SECTIONS = "hidden_sections"
         const val KEY_ORDER = "section_order"
+        const val KEY_LANGUAGES = "language_order"
 
         val BG = Color.rgb(18, 18, 24)
         val CARD = Color.rgb(30, 30, 38)
