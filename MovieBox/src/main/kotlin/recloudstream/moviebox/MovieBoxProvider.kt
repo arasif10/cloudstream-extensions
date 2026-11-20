@@ -71,11 +71,11 @@ class MovieBoxProvider : MainAPI() {
 
     private val app = Requests(defaultHeaders = mapOf("User-Agent" to BROWSER_UA))
 
-    override val mainPage = mainPageOf(
-        "ForYou" to "Popular",
-        "Hottest" to "Trending",
-        "Latest" to "Latest",
-        "Rating" to "Top Rated",
+    override val mainPage get() = mainPageOf(
+        *sectionOptions
+            .filter { it.first !in hiddenSections }
+            .map { it.second to it.first }
+            .toTypedArray(),
     )
 
     // ============================== Home page ==============================
@@ -604,6 +604,12 @@ class MovieBoxProvider : MainAPI() {
     private fun languageRank(language: String): Int {
         val name = language.trim().lowercase()
         if (name.isEmpty()) return LANGUAGE_PRIORITY.size + 1
+        val preferred = preferredLanguage.trim().lowercase()
+        if (preferred.isNotEmpty() &&
+            (name == preferred || name.startsWith("$preferred ") || name.contains(preferred))
+        ) {
+            return -1
+        }
         val index = LANGUAGE_PRIORITY.indexOfFirst {
             name == it || name.startsWith("$it ") || name.contains(it)
         }
@@ -715,7 +721,7 @@ class MovieBoxProvider : MainAPI() {
         isPlayback: Boolean = false,
         forceNoToken: Boolean = false,
     ): Pair<JSONObject, okhttp3.Headers>? {
-        for (host in API_HOSTS) {
+        for (host in orderedHosts()) {
             val url = host + adaptPath(host, path)
             val headers = apiHeaders(url, if (isPost) "POST" else "GET", body, isDetails, isPlayback, forceNoToken)
             val response = runCatching {
@@ -790,7 +796,7 @@ class MovieBoxProvider : MainAPI() {
 
     private suspend fun getToken(): String {
         bearerToken?.let { if (isTokenValid(it)) return it }
-        for (host in API_HOSTS) {
+        for (host in orderedHosts()) {
             val url = "$host/wefeed-mobile-bff/tab/ranking-list" +
                 "?tabId=0&categoryType=4516404531735022304&page=1&perPage=1"
             val response = runCatching {
@@ -899,7 +905,7 @@ class MovieBoxProvider : MainAPI() {
         return expiry > System.currentTimeMillis() / 1000 + 3600
     }
 
-    private companion object {
+    companion object {
         private const val MOBILE_UA =
             "com.community.mbox.in/50020042 (Linux; U; Android 16; en_IN; " +
                 "sdk_gphone64_x86_64; Build/BP22.250325.006; Cronet/133.0.6876.3)"
@@ -921,6 +927,13 @@ class MovieBoxProvider : MainAPI() {
             "https://netfilm.world",
             "https://h5-api.aoneroom.com",
         )
+
+        /** Puts the host chosen in settings before the fallback order. */
+        private fun orderedHosts(): List<String> {
+            val preferred = preferredHost.trim()
+            if (preferred.isEmpty()) return API_HOSTS
+            return listOf(preferred) + API_HOSTS.filter { it != preferred }
+        }
 
         /** Rank for a title that shares no word with the query. */
         private const val NO_MATCH_RANK = 5
@@ -955,9 +968,62 @@ class MovieBoxProvider : MainAPI() {
             "zulu",
         )
 
+        /** Set from the plugin settings screen; empty keeps the default order. */
+        @Volatile
+        var preferredLanguage: String = ""
+
+        /** Preferred API host from settings; empty uses the built-in order. */
+        @Volatile
+        var preferredHost: String = ""
+
+        /** Home sections the user turned off in settings. */
+        @Volatile
+        var hiddenSections: Set<String> = emptySet()
+
+        /** Home sections in display order, label to request data. */
+        val sectionOptions = listOf(
+            "Popular" to "ForYou",
+            "Trending" to "Hottest",
+            "Latest" to "Latest",
+            "Top Rated" to "Rating",
+        )
+
+        /** API host choices for the settings screen, label to base URL. */
+        val hostOptions: List<Pair<String, String>>
+            get() = API_HOSTS.map { it.removePrefix("https://") to it }
+
+        /** Options shown by the plugin settings button, label to language value. */
+        val audioOptions = listOf(
+            "Default (Hindi first)" to "",
+            "Hindi" to "hindi",
+            "English" to "english",
+            "Original" to "original",
+            "Tamil" to "tamil",
+            "Telugu" to "telugu",
+            "Malayalam" to "malayalam",
+            "Kannada" to "kannada",
+            "Bengali" to "bengali",
+            "Marathi" to "marathi",
+            "Punjabi" to "punjabi",
+            "Urdu" to "urdu",
+            "Spanish" to "spanish",
+            "Portuguese" to "portuguese",
+            "German" to "german",
+            "French" to "french",
+            "Japanese" to "japanese",
+            "Korean" to "korean",
+            "Chinese" to "chinese",
+            "Arabic" to "arabic",
+            "Russian" to "russian",
+            "Turkish" to "turkish",
+            "Indonesian" to "indonesian",
+            "Thai" to "thai",
+            "Vietnamese" to "vietnamese",
+            "Filipino" to "filipino",
+        )
+
         /**
-         * CloudStream .cs3 plugins cannot add a provider settings screen, so the
-         * priority is fixed here. Hindi first matches this catalogue's main dub
+         * Default priority: Hindi first matches this catalogue's main dub
          * language; the rest follow the order the card lists them in.
          */
         private val LANGUAGE_PRIORITY = listOf(
