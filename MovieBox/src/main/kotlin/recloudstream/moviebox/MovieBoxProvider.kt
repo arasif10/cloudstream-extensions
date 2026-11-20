@@ -81,20 +81,39 @@ class MovieBoxProvider : MainAPI() {
     // ============================== Home page ==============================
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse? {
-        val body = JSONObject().apply {
-            put("page", page)
-            put("perPage", 20)
-            put("keyword", "")
-            put("sort", request.data)
-            put("channelId", "0")
-            put("classify", "All")
-            put("genre", "All")
-            put("year", "All")
-            put("country", "All")
-        }.toString()
-        val json = apiJson(LIST_PATH, isPost = true, body = body)?.first ?: return null
+        val source = request.data
+        val json = if (source.contains("|")) {
+            // Type section such as "1|2;country=India": filter the list API.
+            val parts = source.substringBefore(";").split("|")
+            val options = source.substringAfter(";", "")
+                .split(";")
+                .mapNotNull { entry ->
+                    val key = entry.substringBefore("=", "")
+                    val value = entry.substringAfter("=", "")
+                    if (key.isBlank() || value.isBlank()) null else key to value
+                }
+                .toMap()
+            val body = JSONObject().apply {
+                put("page", page)
+                put("perPage", 20)
+                put("keyword", "")
+                put("sort", options["sort"] ?: "ForYou")
+                put("channelId", parts.getOrNull(1) ?: "1")
+                put("classify", options["classify"] ?: "All")
+                put("genre", options["genre"] ?: "All")
+                put("year", options["year"] ?: "All")
+                put("country", options["country"] ?: "All")
+            }.toString()
+            apiJson(LIST_PATH, isPost = true, body = body)?.first
+        } else {
+            // Curated ranking section such as "Trending".
+            apiJson(
+                "/wefeed-mobile-bff/tab/ranking-list?tabId=0&categoryType=$source" +
+                    "&page=$page&perPage=20",
+            )?.first
+        } ?: return null
         val data = json.optJSONObject("data") ?: return null
-        val (items, hasMore) = parseList(data)
+        val (items, hasMore) = parseList(data, withDubs = false)
         return newHomePageResponse(request.name, items, hasMore)
     }
 
@@ -353,7 +372,10 @@ class MovieBoxProvider : MainAPI() {
 
     // ============================== List parsing ==============================
 
-    private suspend fun parseList(data: JSONObject): Pair<List<SearchResponse>, Boolean> {
+    private suspend fun parseList(
+        data: JSONObject,
+        withDubs: Boolean = true,
+    ): Pair<List<SearchResponse>, Boolean> {
         val raw = mutableListOf<JSONObject>()
         val seenIds = mutableSetOf<String>()
         fun addSubject(item: JSONObject) {
@@ -411,7 +433,13 @@ class MovieBoxProvider : MainAPI() {
         val cardGroups = groups.values.map { cards ->
             (cards.firstOrNull { !it.hasLanguageTag } ?: cards.first()) to cards
         }
-        val detailLanguages = fetchDubLanguages(cardGroups.map { (card, _) -> card.id })
+        // Home lists skip the per-title details calls; they are only needed
+        // to discover dubs that have no separate language-tagged card.
+        val detailLanguages = if (withDubs) {
+            fetchDubLanguages(cardGroups.map { (card, _) -> card.id })
+        } else {
+            emptyMap()
+        }
 
         val responses = cardGroups.mapNotNull { (card, cards) ->
             val orderedCards = cards.sortedBy { if (it.hasLanguageTag) 1 else 0 }
@@ -982,10 +1010,22 @@ class MovieBoxProvider : MainAPI() {
 
         /** Home sections in display order, label to request data. */
         val sectionOptions = listOf(
-            "Popular" to "ForYou",
-            "Trending" to "Hottest",
-            "Latest" to "Latest",
-            "Top Rated" to "Rating",
+            "Trending" to "4516404531735022304",
+            "Trending in Cinema" to "5692654647815587592",
+            "Bollywood" to "414907768299210008",
+            "South Indian" to "3859721901924910512",
+            "Hollywood" to "8019599703232971616",
+            "Top Series This Week" to "4741626294545400336",
+            "Anime" to "8434602210994128512",
+            "Reality TV" to "1255898847918934600",
+            "Indian Drama" to "4903182713986896328",
+            "Korean Drama" to "7878715743607948784",
+            "Chinese Drama" to "8788126208987989488",
+            "Western TV" to "3910636007619709856",
+            "Turkish Drama" to "5177200225164885656",
+            "Movies" to "1|1",
+            "Series" to "1|2",
+            "Anime Movies" to "1|1006",
         )
 
         /** API host choices for the settings screen, label to base URL. */
