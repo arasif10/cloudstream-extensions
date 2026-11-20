@@ -6,6 +6,7 @@ import android.content.SharedPreferences
 import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.view.Gravity
 import android.view.View
@@ -48,6 +49,7 @@ class MovieBoxPlugin : Plugin() {
         lateinit var openManage: () -> Unit
         lateinit var openHost: () -> Unit
 
+        val width = (context.resources.displayMetrics.widthPixels * 0.92f).toInt()
         openMain = {
             mainDialog = AlertDialog.Builder(context)
                 .setView(buildMainPanel(context, prefs, {
@@ -61,16 +63,12 @@ class MovieBoxPlugin : Plugin() {
                 }))
                 .create()
             mainDialog.setOnShowListener {
-                mainDialog.window?.setLayout(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                )
+                mainDialog.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+                mainDialog.window?.setLayout(width, ViewGroup.LayoutParams.WRAP_CONTENT)
             }
             mainDialog.show()
-            mainDialog.window?.setLayout(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT,
-            )
+            mainDialog.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            mainDialog.window?.setLayout(width, ViewGroup.LayoutParams.WRAP_CONTENT)
         }
         openHost = {
             hostDialog = AlertDialog.Builder(context)
@@ -80,16 +78,12 @@ class MovieBoxPlugin : Plugin() {
                 }))
                 .create()
             hostDialog.setOnShowListener {
-                hostDialog.window?.setLayout(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                )
+                hostDialog.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+                hostDialog.window?.setLayout(width, ViewGroup.LayoutParams.WRAP_CONTENT)
             }
             hostDialog.show()
-            hostDialog.window?.setLayout(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT,
-            )
+            hostDialog.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            hostDialog.window?.setLayout(width, ViewGroup.LayoutParams.WRAP_CONTENT)
         }
         openManage = {
             manageDialog = AlertDialog.Builder(context)
@@ -102,17 +96,14 @@ class MovieBoxPlugin : Plugin() {
                     openMain()
                 }))
                 .create()
+            val height = (context.resources.displayMetrics.heightPixels * 0.88f).toInt()
             manageDialog.setOnShowListener {
-                manageDialog.window?.setLayout(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                )
+                manageDialog.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+                manageDialog.window?.setLayout(width, height)
             }
             manageDialog.show()
-            manageDialog.window?.setLayout(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT,
-            )
+            manageDialog.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            manageDialog.window?.setLayout(width, height)
         }
 
         openMain()
@@ -142,11 +133,13 @@ class MovieBoxPlugin : Plugin() {
             typeface = Typeface.DEFAULT_BOLD
         }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         header.addView(TextView(context).apply {
-            text = "Save"
+            text = "\u2713 Save"
             textSize = 15f
             typeface = Typeface.DEFAULT_BOLD
-            setTextColor(ACCENT)
-            setPadding(half / 2, 8, 0, 8)
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            background = rounded(ACCENT, 22)
+            setPadding(half / 2, 9, half / 2, 9)
             isClickable = true
             setOnClickListener { close() }
         })
@@ -156,7 +149,7 @@ class MovieBoxPlugin : Plugin() {
             orientation = LinearLayout.VERTICAL
             setPadding(half, 0, half, half)
         }
-        root.addView(body, LinearLayout.LayoutParams(-1, 0, 1f))
+        root.addView(body, LinearLayout.LayoutParams(-1, ViewGroup.LayoutParams.WRAP_CONTENT))
 
         body.addView(sectionLabel(context, "API Host"))
         val host = MovieBoxProvider.preferredHost
@@ -169,9 +162,6 @@ class MovieBoxPlugin : Plugin() {
         })
 
         body.addView(sectionLabel(context, "Home Sections"))
-        val visible = MovieBoxProvider.orderedSections().count {
-            it.first !in MovieBoxProvider.hiddenSections
-        }
         body.addView(cardRow(
             context,
             "\uD83C\uDF7F",
@@ -180,23 +170,6 @@ class MovieBoxPlugin : Plugin() {
         ) {
             openManage()
         })
-        body.addView(TextView(context).apply {
-            text = "$visible of ${MovieBoxProvider.orderedSections().size} sections shown"
-            textSize = 12f
-            setTextColor(MUTED)
-            setPadding(4, 10, 0, 0)
-        })
-
-        val closeLabel = TextView(context).apply {
-            text = "Close"
-            textSize = 15f
-            setTextColor(MUTED)
-            gravity = Gravity.CENTER
-            setPadding(0, 18, 0, 8)
-            isClickable = true
-            setOnClickListener { close() }
-        }
-        root.addView(closeLabel)
         return root
     }
 
@@ -438,7 +411,8 @@ class MovieBoxPlugin : Plugin() {
     private fun panelLayout(context: Context): LinearLayout =
         LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(BG)
+            background = rounded(BG, 18)
+            clipToOutline = true
         }
 
     private fun sectionLabel(context: Context, text: String): TextView =
