@@ -117,7 +117,9 @@ class MovieBoxProvider : MainAPI() {
             .split(Regex("[^\\p{L}\\p{N}]+"))
             .filter { it.length >= 2 }
             .ifEmpty { listOf(query.lowercase().trim()) }
-        val matches = items.filter { matchesQuery(it.name, terms) }
+        val matches = items
+            .filter { matchesQuery(it.name, terms) }
+            .sortedBy { queryRank(it.name, query) }
         return newSearchResponseList(matches, hasMore)
     }
 
@@ -552,9 +554,25 @@ class MovieBoxProvider : MainAPI() {
      * Clover), so a card only stays when every query word is in its title.
      */
     private fun matchesQuery(title: String, terms: List<String>): Boolean {
-        val normalized = title.lowercase().replace(Regex("[^\\p{L}\\p{N}]+"), " ").trim()
+        val normalized = normalizeText(title)
         return terms.all { normalized.contains(it) }
     }
+
+    /** Exact titles first, then titles that start with the query, then the rest. */
+    private fun queryRank(title: String, query: String): Int {
+        val base = SEASON_SUFFIX_REGEX.replace(stripLanguageTags(title), "").trim()
+        val normalized = normalizeText(base)
+        val phrase = normalizeText(query)
+        return when {
+            normalized == phrase -> 0
+            normalized.startsWith("$phrase ") -> 1
+            normalized.contains(phrase) -> 2
+            else -> 3
+        }
+    }
+
+    private fun normalizeText(value: String): String =
+        value.lowercase().replace(Regex("[^\\p{L}\\p{N}]+"), " ").trim()
 
     /** Removes the "[Hindi]" style tags so the entry page shows a clean title. */
     private fun stripLanguageTags(title: String): String {
