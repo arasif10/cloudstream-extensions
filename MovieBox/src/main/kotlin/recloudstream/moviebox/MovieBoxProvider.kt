@@ -113,14 +113,12 @@ class MovieBoxProvider : MainAPI() {
         val json = apiJson(SEARCH_PATH, isPost = true, body = body)?.first ?: return null
         val data = json.optJSONObject("data") ?: return null
         val (items, hasMore) = parseList(data)
-        val terms = query.lowercase()
-            .split(Regex("[^\\p{L}\\p{N}]+"))
-            .filter { it.length >= 2 }
-            .ifEmpty { listOf(query.lowercase().trim()) }
-        val matches = items
-            .filter { matchesQuery(it.name, terms) }
-            .sortedBy { queryRank(it.name, query) }
-        return newSearchResponseList(matches, hasMore)
+        val ranked = items
+            .map { it to queryRank(it.name, query) }
+            .filter { it.second < NO_MATCH_RANK }
+            .sortedBy { it.second }
+            .map { it.first }
+        return newSearchResponseList(ranked, hasMore)
     }
 
     // ============================== Details ==============================
@@ -357,21 +355,31 @@ class MovieBoxProvider : MainAPI() {
 
     private suspend fun parseList(data: JSONObject): Pair<List<SearchResponse>, Boolean> {
         val raw = mutableListOf<JSONObject>()
+        val seenIds = mutableSetOf<String>()
+        fun addSubject(item: JSONObject) {
+            val subject = item.optJSONObject("subject") ?: item
+            val id = subject.optString("subjectId").ifBlank { subject.optString("id") }
+            if (id.isNotBlank() && !seenIds.add(id)) return
+            raw.add(item)
+        }
+
+        // Search answers with a relevance-ordered "results" list of subject
+        // groups, while "subjectList" holds the flat list. Merge both: results
+        // adds fuzzy relevance, subjectList adds subjects results skips.
+        val results = data.optJSONArray("results")
+        if (results != null) {
+            for (i in 0 until results.length()) {
+                val subjects = results.optJSONObject(i)?.optJSONArray("subjects") ?: continue
+                for (j in 0 until subjects.length()) {
+                    subjects.optJSONObject(j)?.let { addSubject(it) }
+                }
+            }
+        }
         val direct = data.optJSONArray("subjectList")
             ?: data.optJSONArray("items")
             ?: data.optJSONArray("subjects")
         if (direct != null) {
-            for (i in 0 until direct.length()) direct.optJSONObject(i)?.let { raw.add(it) }
-        } else {
-            val results = data.optJSONArray("results")
-            if (results != null) {
-                for (i in 0 until results.length()) {
-                    val subjects = results.optJSONObject(i)?.optJSONArray("subjects") ?: continue
-                    for (j in 0 until subjects.length()) {
-                        subjects.optJSONObject(j)?.let { raw.add(it) }
-                    }
-                }
-            }
+            for (i in 0 until direct.length()) direct.optJSONObject(i)?.let { addSubject(it) }
         }
         if (raw.isEmpty()) return emptyList<SearchResponse>() to false
 
@@ -550,24 +558,22 @@ class MovieBoxProvider : MainAPI() {
         }
 
     /**
-     * MovieBox pads search results with trending titles (Turok next to Black
-     * Clover), so a card only stays when every query word is in its title.
+     * Search relevance: exact title, then prefix/phrase, then the titles that
+     * match the most query words. NO_MATCH_RANK drops unrelated padding.
      */
-    private fun matchesQuery(title: String, terms: List<String>): Boolean {
-        val normalized = normalizeText(title)
-        return terms.all { normalized.contains(it) }
-    }
-
-    /** Exact titles first, then titles that start with the query, then the rest. */
     private fun queryRank(title: String, query: String): Int {
         val base = SEASON_SUFFIX_REGEX.replace(stripLanguageTags(title), "").trim()
         val normalized = normalizeText(base)
         val phrase = normalizeText(query)
+        val terms = phrase.split(" ").filter { it.isNotBlank() }
+        val matched = terms.count { normalized.contains(it) }
         return when {
             normalized == phrase -> 0
             normalized.startsWith("$phrase ") -> 1
             normalized.contains(phrase) -> 2
-            else -> 3
+            terms.isNotEmpty() && matched == terms.size -> 3
+            matched > 0 -> 4
+            else -> NO_MATCH_RANK
         }
     }
 
@@ -915,6 +921,9 @@ class MovieBoxProvider : MainAPI() {
             "https://netfilm.world",
             "https://h5-api.aoneroom.com",
         )
+
+        /** Rank for a title that shares no word with the query. */
+        private const val NO_MATCH_RANK = 5
 
         private const val LIST_PATH = "/wefeed-mobile-bff/subject-api/list"
         private const val SEARCH_PATH = "/wefeed-mobile-bff/subject-api/search/v2"
