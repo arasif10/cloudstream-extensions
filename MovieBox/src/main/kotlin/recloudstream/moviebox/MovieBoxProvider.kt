@@ -72,7 +72,7 @@ class MovieBoxProvider : MainAPI() {
     private val app = Requests(defaultHeaders = mapOf("User-Agent" to BROWSER_UA))
 
     override val mainPage get() = mainPageOf(
-        *sectionOptions
+        *orderedSections()
             .filter { it.first !in hiddenSections }
             .map { it.second to it.first }
             .toTypedArray(),
@@ -1008,8 +1008,8 @@ class MovieBoxProvider : MainAPI() {
         @Volatile
         var hiddenSections: Set<String> = emptySet()
 
-        /** Home sections in display order, label to request data. */
-        val sectionOptions = listOf(
+        /** Every available home section, label to request data. */
+        val defaultSections = listOf(
             "Trending" to "4516404531735022304",
             "Trending in Cinema" to "5692654647815587592",
             "Bollywood" to "414907768299210008",
@@ -1026,7 +1026,44 @@ class MovieBoxProvider : MainAPI() {
             "Movies" to "1|1",
             "Series" to "1|2",
             "Anime Movies" to "1|1006",
+            "Indian (Movies)" to "1|1;country=India",
+            "Indian (Series)" to "1|2;country=India",
+            "USA (Movies)" to "1|1;classify=Hindi dub;country=United States",
+            "USA (Series)" to "1|2;classify=Hindi dub;country=United States",
+            "Japan (Movies)" to "1|1;country=Japan",
+            "Japan (Series)" to "1|2;country=Japan",
+            "China (Movies)" to "1|1;country=China",
+            "China (Series)" to "1|2;country=China",
+            "Philippines (Movies)" to "1|1;country=Philippines",
+            "Philippines (Series)" to "1|2;country=Philippines",
+            "Thailand (Movies)" to "1|1;country=Thailand",
+            "Thailand (Series)" to "1|2;country=Thailand",
+            "Nollywood (Movies)" to "1|1;country=Nigeria",
+            "Nollywood (Series)" to "1|2;country=Nigeria",
+            "South Korean (Movies)" to "1|1;country=Korea",
+            "South Korean (Series)" to "1|2;country=Korea",
+            "Action (Movies)" to "1|1;classify=Hindi dub;genre=Action",
+            "Crime (Movies)" to "1|1;classify=Hindi dub;genre=Crime",
+            "Comedy (Movies)" to "1|1;classify=Hindi dub;genre=Comedy",
+            "Romance (Movies)" to "1|1;classify=Hindi dub;genre=Romance",
+            "Crime (Series)" to "1|2;classify=Hindi dub;genre=Crime",
+            "Comedy (Series)" to "1|2;classify=Hindi dub;genre=Comedy",
+            "Romance (Series)" to "1|2;classify=Hindi dub;genre=Romance",
         )
+
+        /** User order of section labels; unknown labels are ignored. */
+        @Volatile
+        var sectionOrder: List<String> = defaultSections.map { it.first }
+
+        /** Default order with anything new appended, so old preferences keep working. */
+        fun orderedSections(): List<Pair<String, String>> {
+            val byLabel = defaultSections.toMap()
+            val ordered = sectionOrder.mapNotNull { label ->
+                byLabel[label]?.let { label to it }
+            }
+            val rest = defaultSections.filter { it.first !in sectionOrder }
+            return ordered + rest
+        }
 
         /** API host choices for the settings screen, label to base URL. */
         val hostOptions: List<Pair<String, String>>
