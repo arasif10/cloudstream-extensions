@@ -31,11 +31,16 @@ import com.lagradost.nicehttp.Requests
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
 import org.json.JSONObject
 import java.security.MessageDigest
 import java.security.SecureRandom
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
@@ -82,7 +87,7 @@ class MovieBoxProvider : MainAPI() {
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse? {
         val source = request.data
-        val json = if (source.contains("|")) {
+        val json = (if (source.contains("|")) {
             // Type section such as "1|2;country=India": filter the list API.
             val parts = source.substringBefore(";").split("|")
             val options = source.substringAfter(";", "")
@@ -105,13 +110,23 @@ class MovieBoxProvider : MainAPI() {
                 put("country", options["country"] ?: "All")
             }.toString()
             apiJson(LIST_PATH, isPost = true, body = body)?.first
+        } else if (source.startsWith("tab:")) {
+            // Ranking section: "tab:<tabId>:<categoryType>". tabId picks the
+            // content type (0 movies, 5 series, 8 anime); an unknown
+            // categoryType silently falls back to Cinema.
+            val parts = source.split(":")
+            val tabId = parts.getOrNull(1) ?: "0"
+            val categoryType = parts.getOrNull(2) ?: "0"
+            apiJson(
+                "/wefeed-mobile-bff/tab/ranking-list?tabId=$tabId&categoryType=$categoryType" +
+                    "&page=$page&perPage=20",
+            )?.first
         } else {
-            // Curated ranking section such as "Trending".
             apiJson(
                 "/wefeed-mobile-bff/tab/ranking-list?tabId=0&categoryType=$source" +
                     "&page=$page&perPage=20",
             )?.first
-        } ?: return null
+        }) ?: return null
         val data = json.optJSONObject("data") ?: return null
         val (items, hasMore) = parseList(data, withDubs = false)
         return newHomePageResponse(request.name, items, hasMore)
@@ -162,7 +177,8 @@ class MovieBoxProvider : MainAPI() {
         val rating = subject.optString("imdbRatingValue").toDoubleOrNull()
 
         val ids = subjectIds(subject, data, id)
-        val seasons = seasonMap(ids)
+        val isMovieSubject = subject.optInt("subjectType", 2) == 1
+        val seasons = if (isMovieSubject) emptyMap() else seasonMap(ids)
         val isTv = seasons.isNotEmpty()
         val orderedIds = ids.sortedBy { languageRank(it.second) }
         val idsString = orderedIds.joinToString("~~") { "${it.first}:${it.second}" }
@@ -232,6 +248,9 @@ class MovieBoxProvider : MainAPI() {
                 val dub = arr.optJSONObject(i) ?: continue
                 val sid = dub.optString("subjectId").takeIf { it.isNotBlank() } ?: continue
                 val language = dub.optString("lanName").ifBlank { "Unknown" }
+                // "English sub" style entries are subtitle-only subjects; the
+                // main subject already carries the original audio track.
+                if (language.trim().lowercase().endsWith("sub")) continue
                 if (ids.none { it.first == sid }) ids.add(sid to language)
             }
         }
@@ -239,25 +258,37 @@ class MovieBoxProvider : MainAPI() {
     }
 
     private suspend fun seasonMap(ids: List<Pair<String, String>>): Map<Int, Set<Int>> {
-        val seasons = sortedMapOf<Int, MutableSet<Int>>()
-        for ((sid, _) in ids) {
-            val json = apiJson(
-                "/wefeed-mobile-bff/subject-api/season-info?subjectId=$sid",
-                isDetails = true,
-            )?.first ?: continue
-            val data = json.optJSONObject("data") ?: json
-            val resource = data.optJSONObject("resource") ?: data
-            val arr = resource.optJSONArray("seasons") ?: data.optJSONArray("seasons") ?: continue
-            for (i in 0 until arr.length()) {
-                val season = arr.optJSONObject(i) ?: continue
-                val se = season.optInt("se", 1).coerceAtLeast(1)
-                val allEp = season.optString("allEp")
-                val maxEp = if (allEp.isNotBlank()) {
-                    allEp.split(",").count { it.isNotBlank() }
-                } else {
-                    season.optInt("maxEp", 1)
+        val perSubject = coroutineScope {
+            ids.map { (sid, _) ->
+                async {
+                    val json = apiJson(
+                        "/wefeed-mobile-bff/subject-api/season-info?subjectId=$sid",
+                        isDetails = true,
+                    )?.first ?: return@async emptyList<Pair<Int, Int>>()
+                    val data = json.optJSONObject("data") ?: json
+                    val resource = data.optJSONObject("resource") ?: data
+                    val arr = resource.optJSONArray("seasons")
+                        ?: data.optJSONArray("seasons")
+                        ?: return@async emptyList<Pair<Int, Int>>()
+                    val out = mutableListOf<Pair<Int, Int>>()
+                    for (i in 0 until arr.length()) {
+                        val season = arr.optJSONObject(i) ?: continue
+                        val se = season.optInt("se", 1).coerceAtLeast(1)
+                        val allEp = season.optString("allEp")
+                        val maxEp = if (allEp.isNotBlank()) {
+                            allEp.split(",").count { it.isNotBlank() }
+                        } else {
+                            season.optInt("maxEp", 1)
+                        }
+                        if (maxEp > 0) out.add(se to maxEp)
+                    }
+                    out
                 }
-                if (maxEp <= 0) continue
+            }.awaitAll()
+        }
+        val seasons = sortedMapOf<Int, MutableSet<Int>>()
+        for (pairs in perSubject) {
+            for ((se, maxEp) in pairs) {
                 val epSet = seasons.getOrPut(se) { mutableSetOf() }
                 for (ep in 1..maxEp) epSet.add(ep)
             }
@@ -283,78 +314,135 @@ class MovieBoxProvider : MainAPI() {
         }
         if (ids.isEmpty()) return false
 
-        // One play-info request per audio subject; the responses are small and
-        // independent, so they are fetched together.
-        val playResponses = coroutineScope {
+        // One play-info request per audio subject, with the UGC download list
+        // and captions fetched in parallel. play-info returns a 15-minute
+        // /preview/ file for many episodes, so the full UGC files come first
+        // and play-info is only a fallback for non-preview streams.
+        val responses = coroutineScope {
             ids.map { (sid, language) ->
-                async { language to apiJson(PLAY_PATH(sid, se, ep), isPlayback = true)?.first }
+                async {
+                    val play = apiJson(PLAY_PATH(sid, se, ep), isPlayback = true)?.first
+                    val full = runCatching { fetchUgcStreams(sid, se, ep) }
+                        .getOrNull().orEmpty()
+                    val streams = play?.optJSONObject("data")?.optJSONArray("streams")
+                    val captions = mutableListOf<Pair<String, String>>()
+                    if (streams != null) {
+                        val streamIds = (0 until streams.length()).mapNotNull { i ->
+                            streams.optJSONObject(i)?.optString("id")
+                                ?.takeIf { it.isNotBlank() }
+                        }.distinct()
+                        val captionJsonList = streamIds.map { streamId ->
+                            async {
+                                apiJson(
+                                    "/wefeed-mobile-bff/subject-api/get-stream-captions" +
+                                        "?subjectId=$sid&streamId=$streamId",
+                                    isPlayback = true,
+                                )?.first
+                            }
+                        }.awaitAll()
+                        for (captionsJson in captionJsonList) {
+                            val arr = captionsJson?.optJSONObject("data")
+                                ?.optJSONArray("extCaptions") ?: continue
+                            for (j in 0 until arr.length()) {
+                                val cap = arr.optJSONObject(j) ?: continue
+                                val capUrl = cap.optString("url")
+                                    .takeIf { it.isNotBlank() } ?: continue
+                                captions.add(captionLanguageName(cap) to capUrl)
+                            }
+                        }
+                    }
+                    SubjectPlay(language, streams, full, captions)
+                }
             }.awaitAll()
         }
 
-        val groups = LinkedHashMap<String, MutableList<Pair<Int, ExtractorLink>>>()
         val seenSubtitles = mutableSetOf<String>()
+        for (response in responses) {
+            for ((langName, capUrl) in response.captions) {
+                if (!seenSubtitles.add(capUrl)) continue
+                subtitleCallback(
+                    newSubtitleFile(langName, capUrl) {
+                        headers = mapOf(
+                            "Referer" to STREAM_REFERER,
+                            "User-Agent" to BROWSER_UA,
+                        )
+                    },
+                )
+            }
+        }
 
-        for ((language, json) in playResponses) {
-            val streams = json?.optJSONObject("data")?.optJSONArray("streams") ?: continue
-            val sid = ids.firstOrNull { it.second == language }?.first.orEmpty()
-            for (i in 0 until streams.length()) {
-                val stream = streams.optJSONObject(i) ?: continue
-                val url = stream.optString("url").takeIf { it.isNotBlank() } ?: continue
-                val streamId = stream.optString("id")
-                val cookie = stream.optString("signCookie").takeIf { it.isNotBlank() }
+        val groups = LinkedHashMap<String, MutableList<Pair<Int, ExtractorLink>>>()
+        val seenUrls = mutableSetOf<String>()
+        val seenQuality = mutableMapOf<String, MutableSet<Int>>()
 
-                if (streamId.isNotBlank()) {
-                    val captions = apiJson(
-                        "/wefeed-mobile-bff/subject-api/get-stream-captions?subjectId=$sid&streamId=$streamId",
-                        isPlayback = true,
-                    )?.first
-                    captions?.optJSONObject("data")?.optJSONArray("extCaptions")?.let { arr ->
-                        for (j in 0 until arr.length()) {
-                            val cap = arr.optJSONObject(j) ?: continue
-                            val capUrl = cap.optString("url").takeIf { it.isNotBlank() } ?: continue
-                            if (!seenSubtitles.add(capUrl)) continue
-                            val langName = cap.optString("lanName").ifBlank {
-                                cap.optString("language").ifBlank { "Unknown" }
-                            }
-                            subtitleCallback(
-                                newSubtitleFile(langName, capUrl) {
-                                    headers = mapOf(
-                                        "Referer" to STREAM_REFERER,
-                                        "User-Agent" to BROWSER_UA,
-                                    )
-                                },
-                            )
-                        }
+        fun addLink(language: String, quality: Int, link: ExtractorLink) {
+            val label = displayLanguage(language)
+            val qual = getQualityFromName(if (quality > 0) "${quality}P" else null)
+            // The player lists one link per quality and language.
+            if (!seenQuality.getOrPut(label) { mutableSetOf() }.add(qual)) return
+            groups.getOrPut(label) { mutableListOf() }.add(qual to link)
+        }
+
+        for (response in responses) {
+            val language = response.language
+            if (response.full.isNotEmpty()) {
+                for (full in response.full) {
+                    if (!seenUrls.add(full.url)) continue
+                    val quality = full.resolution.toIntOrNull() ?: 0
+                    val qual = getQualityFromName(if (quality > 0) "${quality}P" else null)
+                    val qualityText = if (full.resolution.isNotBlank()) {
+                        "${full.resolution}P "
+                    } else {
+                        ""
                     }
-                }
-
-                val resolutions = stream.optString("resolutions")
-                    .split(",")
-                    .map { it.trim() }
-                    .filter { it.isNotEmpty() }
-                for (resolution in resolutions) {
-                    val quality = getQualityFromName("${resolution}P")
                     val link = newExtractorLink(
                         source = name,
-                        name = "$name ${resolution}P ($language)",
-                        url = url,
-                        type = when {
-                            stream.optString("format").equals("DASH", ignoreCase = true) ||
-                                url.contains(".mpd", ignoreCase = true) -> ExtractorLinkType.DASH
-                            url.contains(".m3u8", ignoreCase = true) -> ExtractorLinkType.M3U8
-                            else -> ExtractorLinkType.VIDEO
-                        },
+                        name = "$name $qualityText(${displayLanguage(language)})",
+                        url = full.url,
+                        type = linkTypeOf(full.url, null),
                     ) {
-                        referer = STREAM_REFERER
+                        // The UGC CDN rejects browser UAs and the h5 referer
+                        // with 428/429; it only answers the app UA directly.
                         headers = buildMap {
-                            put("Referer", STREAM_REFERER)
-                            put("User-Agent", BROWSER_UA)
-                            cookie?.let { put("Cookie", it) }
+                            put("User-Agent", MOBILE_UA)
+                            full.cookie?.let { put("Cookie", it) }
                         }
-                        this.quality = quality
+                        this.quality = qual
                     }
-                    groups.getOrPut(language) { mutableListOf() }.add(quality to link)
+                    addLink(language, quality, link)
                 }
+                continue
+            }
+
+            val streams = response.streams ?: continue
+            for (i in 0 until streams.length()) {
+                val stream = streams.optJSONObject(i) ?: continue
+                val url = stream.optString("url")
+                    .takeIf { it.isNotBlank() } ?: continue
+                // Never emit the 15-minute /preview/ streams.
+                if (url.contains("/preview/", ignoreCase = true)) continue
+                if (!seenUrls.add(url)) continue
+                val cookie = stream.optString("signCookie")
+                    .takeIf { it.isNotBlank() }
+                val resolution = highestResolution(stream.optString("resolutions"))
+                val quality = resolution
+                val qual = getQualityFromName(if (resolution > 0) "${resolution}P" else null)
+                val qualityText = if (resolution > 0) "${resolution}P " else ""
+                val link = newExtractorLink(
+                    source = name,
+                    name = "$name $qualityText(${displayLanguage(language)})",
+                    url = url,
+                    type = linkTypeOf(url, stream.optString("format")),
+                ) {
+                    referer = STREAM_REFERER
+                    headers = buildMap {
+                        put("Referer", STREAM_REFERER)
+                        put("User-Agent", BROWSER_UA)
+                        cookie?.let { put("Cookie", it) }
+                    }
+                    this.quality = qual
+                }
+                addLink(language, quality, link)
             }
         }
 
@@ -368,6 +456,322 @@ class MovieBoxProvider : MainAPI() {
                 }
             }
         return emitted
+    }
+
+    // ============================== Full streams (UGC) ==============================
+
+    private data class SubjectPlay(
+        val language: String,
+        val streams: JSONArray?,
+        val full: List<UgcStream>,
+        val captions: List<Pair<String, String>>,
+    )
+
+    private data class UgcStream(
+        val url: String,
+        val resolution: String,
+        val cookie: String?,
+        val size: Long = 0L,
+    )
+
+    private data class UgcPage(
+        val entries: List<Pair<Pair<Int, Int>, List<UgcStream>>>,
+        val hasMore: Boolean,
+        val totalCount: Int,
+        val perPage: Int,
+    )
+
+    /**
+     * play-info answers with a 15-minute `/preview/` file for many episodes.
+     * The download list of the same subject has the full files (360P-1080P MP4),
+     * for movies directly and for episodes inside the subject collection.
+     */
+    private suspend fun fetchUgcStreams(subjectId: String, se: Int, ep: Int): List<UgcStream> {
+        val cacheKey = "$subjectId|$se|$ep"
+        ugcCache[cacheKey]?.let { return it }
+        val isMovie = se == 0 && ep == 0
+        val resources = mutableListOf<UgcStream>()
+        val first = apiJson("/wefeed-mobile-bff/ugc/video/first-by-subject?subjectId=$subjectId")
+            ?.first
+        val data = first?.optJSONObject("data")
+        if (data != null) {
+            val ugcId = data.optString("ugcVideoId")
+            if (!isMovie) {
+                val collectionId = data.optJSONObject("belongToCollection")
+                    ?.optString("collectionId").orEmpty()
+                if (collectionId.isNotBlank()) {
+                    resources.addAll(findCollectionStreams(collectionId, se, ep))
+                }
+            }
+            if (resources.isEmpty() && ugcId.isNotBlank() && ugcId != "0" &&
+                (isMovie || matchesEpisode(data.optString("epTitle"), se, ep))
+            ) {
+                resources.addAll(fetchUgcDownload(ugcId))
+            }
+        }
+        if (resources.isEmpty() && !isMovie) {
+            // Fallback: the subject resource list holds one full file per episode.
+            resources.addAll(findResourceStreams(subjectId, se, ep))
+        }
+
+        val result = cleanUgcStreams(resources)
+        if (result.isNotEmpty()) {
+            if (ugcCache.size > 300) ugcCache.clear()
+            ugcCache[cacheKey] = result
+        }
+        return result
+    }
+
+    private suspend fun fetchUgcDownload(ugcVideoId: String): List<UgcStream> {
+        val json = apiJson("/wefeed-mobile-bff/ugc/video/download?ugcVideoId=$ugcVideoId")?.first
+            ?: return emptyList()
+        val items = json.optJSONObject("data")?.optJSONArray("items") ?: return emptyList()
+        val out = mutableListOf<UgcStream>()
+        for (i in 0 until items.length()) {
+            items.optJSONObject(i)?.let { out.addAll(ugcStreamsOf(it)) }
+        }
+        return out
+    }
+
+    /**
+     * Collection and resource pages are sorted by season and episode, so binary
+     * search finds an episode in a long list (One Piece has over 1100 entries)
+     * in a few requests instead of walking every page from the start.
+     */
+    private suspend fun findCollectionStreams(collectionId: String, se: Int, ep: Int): List<UgcStream> {
+        val cacheKey = "$collectionId|$se|$ep"
+        ugcCollectionCache[cacheKey]?.let { return it }
+        return findInPagedUgc(se to ep, cacheKey) { page -> fetchUgcPage(collectionId, page) }
+    }
+
+    private suspend fun findResourceStreams(subjectId: String, se: Int, ep: Int): List<UgcStream> {
+        val cacheKey = "resource|$subjectId|$se|$ep"
+        ugcCollectionCache[cacheKey]?.let { return it }
+        return findInPagedUgc(se to ep, cacheKey) { page -> fetchResourcePage(subjectId, page) }
+    }
+
+    private suspend fun findInPagedUgc(
+        target: Pair<Int, Int>,
+        cacheKey: String,
+        fetchPage: suspend (Int) -> UgcPage?,
+    ): List<UgcStream> {
+        val first = fetchPage(1) ?: return emptyList()
+        first.entries.firstOrNull { it.first == target }?.let {
+            cacheCollectionEpisode(cacheKey, it.second)
+            return it.second
+        }
+        val perPage = first.perPage.takeIf { it > 0 } ?: UGC_PAGE_SIZE
+        val lastPage = when {
+            first.totalCount > 0 -> (first.totalCount + perPage - 1) / perPage
+            first.hasMore -> 2
+            else -> 1
+        }.coerceIn(1, UGC_MAX_PAGES)
+        if (lastPage < 2) return emptyList()
+
+        var lo = 2
+        var hi = lastPage
+        var fallbackFrom = -1
+        var fallbackTo = -1
+        while (lo <= hi) {
+            val mid = (lo + hi) / 2
+            val pageData = fetchPage(mid)
+            if (pageData == null) {
+                // Page request failed: check the remaining range one page at a
+                // time instead of giving up on the whole episode.
+                fallbackFrom = lo
+                fallbackTo = hi
+                break
+            }
+            pageData.entries.firstOrNull { it.first == target }?.let {
+                cacheCollectionEpisode(cacheKey, it.second)
+                return it.second
+            }
+            val firstKey = pageData.entries.firstOrNull()?.first
+            val lastKey = pageData.entries.lastOrNull()?.first
+            when {
+                firstKey == null || lastKey == null ||
+                    compareEpisode(target, firstKey) < 0 -> hi = mid - 1
+                compareEpisode(target, lastKey) > 0 -> lo = mid + 1
+                // The target would be on this page if it exists at all.
+                else -> return emptyList()
+            }
+        }
+        if (fallbackFrom in 2..fallbackTo) {
+            for (page in fallbackFrom..fallbackTo) {
+                val pageData = fetchPage(page) ?: continue
+                pageData.entries.firstOrNull { it.first == target }?.let {
+                    cacheCollectionEpisode(cacheKey, it.second)
+                    return it.second
+                }
+            }
+        }
+        return emptyList()
+    }
+
+    private suspend fun fetchUgcPage(collectionId: String, page: Int): UgcPage? {
+        val cacheKey = "$collectionId|$page"
+        ugcPageCache[cacheKey]?.let { return it }
+        val json = apiJson(
+            "/wefeed-mobile-bff/ugc/collection/download-list" +
+                "?collectionId=$collectionId&page=$page&perPage=$UGC_PAGE_SIZE",
+        )?.first ?: return null
+        val data = json.optJSONObject("data") ?: return null
+        val items = data.optJSONArray("items") ?: return null
+        val entries = mutableListOf<Pair<Pair<Int, Int>, List<UgcStream>>>()
+        for (i in 0 until items.length()) {
+            val item = items.optJSONObject(i) ?: continue
+            val key = parseEpisodeKey(item.optString("epTitle")) ?: continue
+            val streams = cleanUgcStreams(ugcStreamsOf(item))
+            if (streams.isNotEmpty()) entries.add(key to streams)
+        }
+        val pager = data.optJSONObject("pager")
+        val pageData = UgcPage(
+            entries = entries,
+            hasMore = pager?.optBoolean("hasMore") == true,
+            totalCount = pager?.optString("totalCount")?.toIntOrNull() ?: entries.size,
+            perPage = pager?.optString("perPage")?.toIntOrNull() ?: UGC_PAGE_SIZE,
+        )
+        cacheUgcPage(cacheKey, pageData)
+        return pageData
+    }
+
+    private suspend fun fetchResourcePage(subjectId: String, page: Int): UgcPage? {
+        val cacheKey = "resource|$subjectId|$page"
+        ugcPageCache[cacheKey]?.let { return it }
+        val json = apiJson(
+            "/wefeed-mobile-bff/subject-api/resource" +
+                "?subjectId=$subjectId&page=$page&perPage=$RESOURCE_PAGE_SIZE",
+        )?.first ?: return null
+        val data = json.optJSONObject("data") ?: return null
+        val list = data.optJSONArray("list") ?: return null
+        val entries = mutableListOf<Pair<Pair<Int, Int>, List<UgcStream>>>()
+        for (i in 0 until list.length()) {
+            val item = list.optJSONObject(i) ?: continue
+            val se = item.optInt("se", -1)
+            val ep = item.optInt("ep", -1)
+            if (se < 0 || ep < 0) continue
+            val stream = resourceStreamOf(item) ?: continue
+            entries.add((se to ep) to listOf(stream))
+        }
+        val pager = data.optJSONObject("pager")
+        val pageData = UgcPage(
+            entries = entries,
+            hasMore = pager?.optBoolean("hasMore") == true,
+            totalCount = pager?.optString("totalCount")?.toIntOrNull() ?: entries.size,
+            perPage = pager?.optString("perPage")?.toIntOrNull() ?: RESOURCE_PAGE_SIZE,
+        )
+        cacheUgcPage(cacheKey, pageData)
+        return pageData
+    }
+
+    private fun cacheUgcPage(cacheKey: String, pageData: UgcPage) {
+        if (ugcPageCache.size > 250) ugcPageCache.clear()
+        ugcPageCache[cacheKey] = pageData
+    }
+
+    private fun resourceStreamOf(item: JSONObject): UgcStream? {
+        val url = item.optString("resourceLink")
+            .takeIf { it.isNotBlank() } ?: return null
+        val resolution = parseResolution(item.optString("resolution")) ?: return null
+        val cookie = item.optString("signCookie").takeIf { it.isNotBlank() }
+        val size = item.optString("size").toLongOrNull() ?: 0L
+        return UgcStream(url, resolution, cookie, size)
+    }
+
+    private fun cacheCollectionEpisode(cacheKey: String, streams: List<UgcStream>) {
+        val cleaned = cleanUgcStreams(streams)
+        if (cleaned.isEmpty()) return
+        if (ugcCollectionCache.size > 300) ugcCollectionCache.clear()
+        ugcCollectionCache[cacheKey] = cleaned
+    }
+
+    private fun ugcStreamsOf(item: JSONObject): List<UgcStream> {
+        val arr = item.optJSONArray("resources") ?: return emptyList()
+        val out = mutableListOf<UgcStream>()
+        for (i in 0 until arr.length()) {
+            val res = arr.optJSONObject(i) ?: continue
+            val url = res.optString("url").takeIf { it.isNotBlank() } ?: continue
+            val resolution = parseResolution(res.optString("resolutions")) ?: continue
+            val cookie = res.optString("signCookie").takeIf { it.isNotBlank() }
+            val size = res.optString("size").toLongOrNull() ?: 0L
+            out.add(UgcStream(url, resolution, cookie, size))
+        }
+        return out
+    }
+
+    private fun cleanUgcStreams(streams: List<UgcStream>): List<UgcStream> =
+        streams
+            .distinctBy { it.url }
+            .groupBy { it.resolution }
+            .map { (_, list) -> list.maxByOrNull { it.size } ?: list.first() }
+            .sortedByDescending { it.resolution.toIntOrNull() ?: 0 }
+
+    private fun parseResolution(raw: String): String? {
+        val value = raw.substringBefore(",").trim().lowercase()
+        if (value.isBlank()) return null
+        if (value.contains("4k") || value.contains("2160")) return "2160"
+        return Regex("""\d+""").find(value)?.value
+    }
+
+    private fun parseEpisodeKey(epTitle: String): Pair<Int, Int>? {
+        if (epTitle.isBlank()) return null
+        val match = EP_TITLE_REGEX.find(epTitle) ?: return null
+        val season = match.groupValues[1].toIntOrNull() ?: return null
+        val episode = match.groupValues[2].toIntOrNull() ?: return null
+        return season to episode
+    }
+
+    private fun matchesEpisode(epTitle: String, se: Int, ep: Int): Boolean =
+        parseEpisodeKey(epTitle) == (se to ep)
+
+    private fun compareEpisode(a: Pair<Int, Int>, b: Pair<Int, Int>): Int =
+        if (a.first != b.first) a.first.compareTo(b.first) else a.second.compareTo(b.second)
+
+    private fun linkTypeOf(url: String, format: String?): ExtractorLinkType =
+        when {
+            format.equals("DASH", ignoreCase = true) ||
+                url.contains(".mpd", ignoreCase = true) -> ExtractorLinkType.DASH
+            url.contains(".m3u8", ignoreCase = true) -> ExtractorLinkType.M3U8
+            else -> ExtractorLinkType.VIDEO
+        }
+
+    private fun highestResolution(raw: String): Int =
+        Regex("""\d+""").findAll(raw)
+            .mapNotNull { it.value.toIntOrNull() }
+            .filter { it in 144..4320 }
+            .maxOrNull() ?: 0
+
+    private fun displayLanguage(raw: String): String {
+        val cleaned = cleanLanguageToken(raw.trim())
+        if (cleaned.isBlank()) return "Original"
+        return when (cleaned.lowercase()) {
+            "original", "original audio" -> "Original"
+            "esla" -> "Spanish (LatAm)"
+            "ptbr" -> "Portuguese (Brazil)"
+            "ukr" -> "Ukrainian"
+            else -> cleaned.replaceFirstChar { it.uppercase() }
+        }
+    }
+
+    private fun captionLanguageName(cap: JSONObject): String {
+        val code = cap.optString("lan").trim()
+        val rawName = cap.optString("lanName").trim()
+        val fromCode = if (code.isNotBlank()) {
+            runCatching { Locale.forLanguageTag(code).displayLanguage }
+                .getOrNull().orEmpty()
+        } else {
+            ""
+        }
+        // Some captions give an abbreviation such as "BD" as lanName; use
+        // the language code (for example en -> English) when that happens.
+        val usableName = rawName.isNotBlank() &&
+            !rawName.equals("BD", ignoreCase = true) &&
+            !(rawName.length <= 3 && !rawName.contains(" "))
+        return when {
+            usableName -> rawName
+            fromCode.isNotBlank() -> fromCode
+            else -> rawName.ifBlank { code.ifBlank { "Unknown" } }
+        }
     }
 
     // ============================== List parsing ==============================
@@ -579,8 +983,8 @@ class MovieBoxProvider : MainAPI() {
 
     private fun canonicalLanguage(value: String): String =
         when (val name = value.trim().lowercase()) {
-            "esla" -> "Spanish (LatAm)"
-            "ptbr" -> "Portuguese (Brazil)"
+            "esla", "spanish (latam)", "spanish (latin america)" -> "Spanish (LatAm)"
+            "ptbr", "portuguese (brazil)" -> "Portuguese (Brazil)"
             "ukr" -> "Ukrainian"
             else -> name.replaceFirstChar { it.uppercase() }
         }
@@ -744,45 +1148,69 @@ class MovieBoxProvider : MainAPI() {
         isPlayback: Boolean = false,
         forceNoToken: Boolean = false,
     ): Pair<JSONObject, okhttp3.Headers>? {
+        var tokenRefreshed = false
         for (host in orderedHosts()) {
-            val url = host + adaptPath(host, path)
-            val headers = apiHeaders(url, if (isPost) "POST" else "GET", body, isDetails, isPlayback, forceNoToken)
-            val response = runCatching {
-                if (isPost) {
-                    app.post(
-                        url,
-                        headers = headers,
-                        requestBody = body.orEmpty().toRequestBody(JSON_MEDIA_TYPE),
-                        cacheTime = 0,
-                    )
-                } else {
-                    app.get(url, headers = headers, cacheTime = 0)
+            val url = host + path
+            var attempt = 0
+            while (attempt < 2) {
+                attempt++
+                val headers = apiHeaders(
+                    url,
+                    if (isPost) "POST" else "GET",
+                    body,
+                    isDetails,
+                    isPlayback,
+                    forceNoToken,
+                )
+                val result = runCatching {
+                    withTimeoutOrNull(REQUEST_TIMEOUT_MS) {
+                        if (isPost) {
+                            app.post(
+                                url,
+                                headers = headers,
+                                requestBody = body.orEmpty().toRequestBody(JSON_MEDIA_TYPE),
+                                cacheTime = 0,
+                            )
+                        } else {
+                            app.get(url, headers = headers, cacheTime = 0)
+                        }
+                    }
                 }
-            }.getOrNull() ?: continue
-            val text = response.text.trim()
-            if (!text.startsWith("{")) continue
-            val json = runCatching { JSONObject(text) }.getOrNull() ?: continue
-            if (json.optInt("code", -1) != 0) continue
-            return json to response.headers
+                val response = result.getOrNull()
+                if (response == null) {
+                    val message = result.exceptionOrNull()?.message.orEmpty()
+                    if (!forceNoToken && !tokenRefreshed &&
+                        (message.contains("401") || message.contains("441"))
+                    ) {
+                        bearerToken = null
+                        tokenRefreshed = true
+                        if (attempt < 2) continue
+                    }
+                    break
+                }
+                val text = response.text.trim()
+                if (!text.startsWith("{")) break
+                val json = runCatching { JSONObject(text) }.getOrNull() ?: break
+                val code = json.optInt("code", -1)
+                if (code == 0) {
+                    if (activeHost != host) activeHost = host
+                    return json to response.headers
+                }
+                if ((code == 401 || code == 441) && !forceNoToken && !tokenRefreshed) {
+                    bearerToken = null
+                    tokenRefreshed = true
+                    if (attempt < 2) continue
+                }
+                // 407 is an invalid signature; try the next host.
+                if (code == 407) break
+                // Any other error code is a real answer from a working host;
+                // do not retry it on every host.
+                if (activeHost != host) activeHost = host
+                return null
+            }
         }
         return null
     }
-
-    private fun adaptPath(host: String, path: String): String =
-        if (host.contains("aoneroom")) {
-            path
-                .replace("/wefeed-h5api-bff/detail", "/wefeed-mobile-bff/subject-api/get")
-                .replace("/wefeed-h5api-bff/subject/play", "/wefeed-mobile-bff/subject-api/play-info")
-                .replace("/wefeed-h5api-bff/subject/search", "/wefeed-mobile-bff/subject-api/search/v2")
-                .replace("/wefeed-h5api-bff/subject/filter", "/wefeed-mobile-bff/subject-api/list")
-        } else {
-            path
-                .replace("/wefeed-mobile-bff/subject-api/get", "/wefeed-h5api-bff/detail")
-                .replace("/wefeed-mobile-bff/subject-api/season-info", "/wefeed-h5api-bff/detail")
-                .replace("/wefeed-mobile-bff/subject-api/play-info", "/wefeed-h5api-bff/subject/play")
-                .replace("/wefeed-mobile-bff/subject-api/search/v2", "/wefeed-h5api-bff/subject/search")
-                .replace("/wefeed-mobile-bff/subject-api/list", "/wefeed-h5api-bff/subject/filter")
-        }
 
     private suspend fun apiHeaders(
         url: String,
@@ -819,24 +1247,31 @@ class MovieBoxProvider : MainAPI() {
 
     private suspend fun getToken(): String {
         bearerToken?.let { if (isTokenValid(it)) return it }
-        for (host in orderedHosts()) {
-            val url = "$host/wefeed-mobile-bff/tab/ranking-list" +
-                "?tabId=0&categoryType=4516404531735022304&page=1&perPage=1"
-            val response = runCatching {
-                app.get(
-                    url,
-                    headers = apiHeaders(url, "GET", null, false, false, true),
-                    cacheTime = 0,
-                )
-            }.getOrNull() ?: continue
-            val xUser = response.headers["x-user"] ?: continue
-            val token = runCatching { JSONObject(xUser).optString("token") }.getOrNull().orEmpty()
-            if (token.isNotBlank() && isTokenValid(token)) {
-                bearerToken = token
-                return token
+        return tokenMutex.withLock {
+            bearerToken?.let { if (isTokenValid(it)) return@withLock it }
+            for (host in orderedHosts()) {
+                val url = "$host/wefeed-mobile-bff/tab/ranking-list" +
+                    "?tabId=0&categoryType=4516404531735022304&page=1&perPage=1"
+                val response = runCatching {
+                    withTimeoutOrNull(REQUEST_TIMEOUT_MS) {
+                        app.get(
+                            url,
+                            headers = apiHeaders(url, "GET", null, false, false, true),
+                            cacheTime = 0,
+                        )
+                    }
+                }.getOrNull() ?: continue
+                val xUser = response.headers["x-user"] ?: continue
+                val token = runCatching { JSONObject(xUser).optString("token") }
+                    .getOrNull().orEmpty()
+                if (token.isNotBlank() && isTokenValid(token)) {
+                    bearerToken = token
+                    if (activeHost != host) activeHost = host
+                    return@withLock token
+                }
             }
+            ""
         }
-        return ""
     }
 
     private fun clientInfo(): String = JSONObject().apply {
@@ -941,9 +1376,11 @@ class MovieBoxProvider : MainAPI() {
 
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
+        // Every host answers the same /wefeed-mobile-bff API.
         private val API_HOSTS = listOf(
             "https://apig.inmoviebox.com",
             "https://apii.inmoviebox.com",
+            "https://api.inmoviebox.com",
             "https://api7.aoneroom.com",
             "https://api6.aoneroom.com",
             "https://api5.aoneroom.com",
@@ -952,11 +1389,15 @@ class MovieBoxProvider : MainAPI() {
             "https://api3.aoneroom.com",
         )
 
-        /** Puts the host chosen in settings before the fallback order. */
+        /** Puts the preferred/working hosts before the fallback order. */
         private fun orderedHosts(): List<String> {
+            val hosts = ArrayList<String>(API_HOSTS.size + 2)
             val preferred = preferredHost.trim()
-            if (preferred.isEmpty()) return API_HOSTS
-            return listOf(preferred) + API_HOSTS.filter { it != preferred }
+            if (preferred.isNotEmpty()) hosts.add(preferred)
+            val active = activeHost
+            if (active.isNotEmpty() && active !in hosts) hosts.add(active)
+            for (host in API_HOSTS) if (host !in hosts) hosts.add(host)
+            return hosts
         }
 
         /** Rank for a title that shares no word with the query. */
@@ -969,6 +1410,7 @@ class MovieBoxProvider : MainAPI() {
             "/wefeed-mobile-bff/subject-api/play-info?subjectId=$subjectId&se=$se&ep=$ep"
 
         private val YEAR_REGEX = Regex("""\b(?:19|20)\d{2}\b""")
+        private val EP_TITLE_REGEX = Regex("""S\s*(\d+)\s*EP?\s*(\d+)""", RegexOption.IGNORE_CASE)
         private val BRACKET_TAG_REGEX = Regex("""\s*\[([^\]]+)]""")
         private val SEASON_SUFFIX_REGEX = Regex("""\bS\d+(?:\s*-\s*S\d+)?\s*$""")
 
@@ -986,10 +1428,11 @@ class MovieBoxProvider : MainAPI() {
             "dutch", "english", "esla", "filipino", "french", "german", "greek",
             "hebrew", "hindi", "hungarian", "indonesian", "italian", "japanese",
             "kannada", "korean", "kurdish", "malay", "malayalam", "mandarin", "nepali",
-            "persian", "polish", "portuguese", "ptbr", "punjabi", "romanian", "russian",
-            "sinhala", "spanish", "spanishlatam", "swahili", "tagalog", "tamil",
+            "persian", "polish", "portuguese", "portuguese (brazil)", "ptbr", "punjabi",
+            "romanian", "russian", "sinhala", "spanish", "spanish (latam)",
+            "spanish (latin america)", "spanishlatam", "swahili", "tagalog", "tamil",
             "telugu", "thai", "turkish", "ukr", "ukrainian", "urdu", "vietnamese",
-            "zulu",
+            "zulu", "marathi", "gujarati", "assamese", "odia", "oriya", "bhojpuri",
         )
 
         /** User priority order of audio language values; empty uses defaults. */
@@ -1008,25 +1451,43 @@ class MovieBoxProvider : MainAPI() {
         @Volatile
         var preferredHost: String = ""
 
+        /** Last host that answered successfully, tried right after preferred. */
+        @Volatile
+        private var activeHost: String = ""
+
         /** Home sections the user turned off in settings. */
         @Volatile
         var hiddenSections: Set<String> = emptySet()
 
         /** Every available home section, label to request data. */
         val defaultSections = listOf(
-            "Trending" to "4516404531735022304",
-            "Trending in Cinema" to "5692654647815587592",
-            "Bollywood" to "414907768299210008",
-            "South Indian" to "3859721901924910512",
-            "Hollywood" to "8019599703232971616",
-            "Top Series This Week" to "4741626294545400336",
-            "Anime" to "8434602210994128512",
-            "Reality TV" to "1255898847918934600",
-            "Indian Drama" to "4903182713986896328",
-            "Korean Drama" to "7878715743607948784",
-            "Chinese Drama" to "8788126208987989488",
-            "Western TV" to "3910636007619709856",
-            "Turkish Drama" to "5177200225164885656",
+            "Cinema" to "tab:0:5692654647815587592",
+            "TOP Movies" to "tab:0:3343007159239034280",
+            "Bollywood" to "tab:0:414907768299210008",
+            "South Indian" to "tab:0:3859721901924910512",
+            "Hollywood" to "tab:0:8019599703232971616",
+            "New Release" to "tab:0:1488104699998914056",
+            "New Bengali" to "tab:0:6144409817256968824",
+            "Top Series This Week" to "tab:5:8992795696977837544",
+            "Indian Drama" to "tab:5:4903182713986896328",
+            "Reality TV" to "tab:5:1255898847918934600",
+            "Western TV" to "tab:5:3910636007619709856",
+            "Turkish Drama" to "tab:5:5177200225164885656",
+            "Asian Drama" to "tab:5:1976033493293449744",
+            "Bengali Series" to "tab:5:735765054104261208",
+            "Series New Release" to "tab:5:6768518077748858592",
+            "Anime" to "tab:8:8434602210994128512",
+            "Anime: Dark Fantasy" to "tab:8:3085012826717671128",
+            "Anime: Isekai" to "tab:8:1984688681323581120",
+            "Anime: Sci-Fi" to "tab:8:3872057201007156976",
+            "Anime: Sports" to "tab:8:26746744553834104",
+            "Anime: Comedy" to "tab:8:8094101944874193256",
+            "Anime: Suspense" to "tab:8:5720200271855268792",
+            "Anime: Sweet Love" to "tab:8:8783930249278097024",
+            "Anime: School Love" to "tab:8:3241825906289167712",
+            "Anime: Harem" to "tab:8:1094265050883392352",
+            "Anime: Heart Warming" to "tab:8:6369393711893598568",
+            "Anime: Animated Film" to "tab:8:536501058407990248",
             "Movies" to "1|1",
             "Series" to "1|2",
             "Anime Movies" to "1|1006",
@@ -1103,7 +1564,20 @@ class MovieBoxProvider : MainAPI() {
             "Filipino" to "filipino",
         )
 
+        private const val REQUEST_TIMEOUT_MS = 8_000L
+        private const val UGC_PAGE_SIZE = 50
+        private const val RESOURCE_PAGE_SIZE = 15
+        private const val UGC_MAX_PAGES = 100
+
+        private val tokenMutex = Mutex()
+
         private val dubCache = ConcurrentHashMap<String, List<String>>()
+
+        private val ugcCache = ConcurrentHashMap<String, List<UgcStream>>()
+
+        private val ugcCollectionCache = ConcurrentHashMap<String, List<UgcStream>>()
+
+        private val ugcPageCache = ConcurrentHashMap<String, UgcPage>()
 
         /** Stable for the process, like the token it is paired with. */
         private val deviceId by lazy {
