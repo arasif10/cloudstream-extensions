@@ -177,6 +177,8 @@ class MovieBoxProvider : MainAPI() {
         val rating = subject.optString("imdbRatingValue").toDoubleOrNull()
 
         val ids = subjectIds(subject, data, id)
+        val mainSubjectId = subject.optString("subjectId").ifBlank { id }
+        detailPathOf(subject).takeIf { it.isNotBlank() }?.let { detailPathCache[mainSubjectId] = it }
         val isMovieSubject = subject.optInt("subjectType", 2) == 1
         val seasons = if (isMovieSubject) emptyMap() else seasonMap(ids)
         val isTv = seasons.isNotEmpty()
@@ -324,6 +326,10 @@ class MovieBoxProvider : MainAPI() {
                     val play = apiJson(PLAY_PATH(sid, se, ep), isPlayback = true)?.first
                     val full = runCatching { fetchUgcStreams(sid, se, ep) }
                         .getOrNull().orEmpty()
+                    // The web player endpoint gives 1080p/720p MP4 files for
+                    // free; the mobile API only exposes 480p without a VIP.
+                    val web = runCatching { fetchWebStreams(sid, se, ep) }
+                        .getOrNull().orEmpty()
                     val streams = play?.optJSONObject("data")?.optJSONArray("streams")
                     val captions = mutableListOf<Pair<String, String>>()
                     if (streams != null) {
@@ -351,7 +357,7 @@ class MovieBoxProvider : MainAPI() {
                             }
                         }
                     }
-                    SubjectPlay(language, streams, full, captions)
+                    SubjectPlay(language, streams, full, web, captions)
                 }
             }.awaitAll()
         }
@@ -385,6 +391,27 @@ class MovieBoxProvider : MainAPI() {
 
         for (response in responses) {
             val language = response.language
+            for (web in response.web) {
+                if (!seenUrls.add(web.url)) continue
+                val quality = web.resolution
+                val qual = getQualityFromName(if (quality > 0) "${quality}P" else null)
+                val qualityText = if (quality > 0) "${quality}P " else ""
+                val link = newExtractorLink(
+                    source = name,
+                    name = "$name $qualityText(${displayLanguage(language)})",
+                    url = web.url,
+                    type = linkTypeOf(web.url, null),
+                ) {
+                    headers = buildMap {
+                        put("User-Agent", WEB_UA)
+                        put("Referer", "${web.host}/")
+                        put("Origin", web.host)
+                        web.cookie?.let { put("Cookie", it) }
+                    }
+                    this.quality = qual
+                }
+                addLink(language, quality, link)
+            }
             if (response.full.isNotEmpty()) {
                 for (full in response.full) {
                     if (!seenUrls.add(full.url)) continue
@@ -411,7 +438,6 @@ class MovieBoxProvider : MainAPI() {
                     }
                     addLink(language, quality, link)
                 }
-                continue
             }
 
             val streams = response.streams ?: continue
@@ -464,8 +490,109 @@ class MovieBoxProvider : MainAPI() {
         val language: String,
         val streams: JSONArray?,
         val full: List<UgcStream>,
+        val web: List<WebStream>,
         val captions: List<Pair<String, String>>,
     )
+
+    private data class WebStream(
+        val url: String,
+        val resolution: Int,
+        val host: String,
+        val cookie: String?,
+    )
+
+    /** Finds the web detail slug ("black-clover-xxxx") for a subject id. */
+    private suspend fun detailPathFor(subjectId: String): String? {
+        detailPathCache[subjectId]?.takeIf { it.isNotBlank() }?.let { return it }
+        val json = apiJson(
+            "/wefeed-mobile-bff/subject-api/get?subjectId=$subjectId",
+            isDetails = true,
+        )?.first ?: return null
+        val data = json.optJSONObject("data") ?: return null
+        val subject = data.optJSONObject("subject") ?: data
+        val path = detailPathOf(subject)
+        if (path.isNotBlank()) {
+            if (detailPathCache.size > 500) detailPathCache.clear()
+            detailPathCache[subjectId] = path
+            return path
+        }
+        return null
+    }
+
+    private fun detailPathOf(subject: JSONObject): String {
+        val detailUrl = subject.optString("detailUrl")
+        if (detailUrl.isNotBlank()) {
+            val path = Uri.parse(detailUrl).path.orEmpty()
+            val marker = "/detail/"
+            val index = path.indexOf(marker)
+            if (index >= 0) {
+                return path.substring(index + marker.length).substringBefore("/")
+            }
+        }
+        return subject.optString("detailPath")
+    }
+
+    /**
+     * The web player API returns 360p-1080p MP4 files without a VIP, while the
+     * mobile play-info endpoint stops at 480p for non-members. It needs the
+     * subject's web slug and a browser-like request.
+     */
+    private suspend fun fetchWebStreams(subjectId: String, se: Int, ep: Int): List<WebStream> {
+        val cacheKey = "web|$subjectId|$se|$ep"
+        webCache[cacheKey]?.let { return it }
+        val detailPath = detailPathFor(subjectId) ?: return emptyList()
+        val token = getToken()
+        for (host in WEB_HOSTS) {
+            val url = "$host/wefeed-h5api-bff/subject/play?subjectId=$subjectId&se=$se&ep=$ep" +
+                "&detailPath=${Uri.encode(detailPath)}&streamSignType=1" +
+                "&supportCodecs%5Bhevc%5D=1&supportCodecs%5Bh264%5D=1"
+            val headers = buildMap {
+                put("User-Agent", WEB_UA)
+                put(
+                    "Referer",
+                    "$host/movies/$detailPath?id=$subjectId&type=/movie/detail" +
+                        "&detailSe=&detailEp=&lang=en",
+                )
+                put("Accept", "application/json")
+                put("x-client-info", "{\"timezone\":\"Asia/Calcutta\"}")
+                put("x-request-lang", "en")
+                put("x-vip-restrict", "0")
+                put("x-no-high-risk-restrict", "0")
+                put("x-source", "moviebox")
+                if (token.isNotEmpty()) put("Authorization", "Bearer $token")
+            }
+            val response = runCatching {
+                withTimeoutOrNull(REQUEST_TIMEOUT_MS) {
+                    app.get(url, headers = headers, cacheTime = 0)
+                }
+            }.getOrNull() ?: continue
+            val text = response.text.trim()
+            if (!text.startsWith("{")) continue
+            val json = runCatching { JSONObject(text) }.getOrNull() ?: continue
+            if (json.optInt("code", -1) != 0) continue
+            val arr = json.optJSONObject("data")?.optJSONArray("streams") ?: continue
+            val out = mutableListOf<WebStream>()
+            for (i in 0 until arr.length()) {
+                val stream = arr.optJSONObject(i) ?: continue
+                val streamUrl = stream.optString("url").takeIf { it.isNotBlank() } ?: continue
+                val format = stream.optString("format")
+                if (format.equals("DASH", ignoreCase = true) ||
+                    streamUrl.contains(".mpd", ignoreCase = true)
+                ) {
+                    continue
+                }
+                val resolution = highestResolution(stream.optString("resolutions"))
+                val cookie = stream.optString("signCookie").takeIf { it.isNotBlank() }
+                out.add(WebStream(streamUrl, resolution, host, cookie))
+            }
+            if (out.isNotEmpty()) {
+                if (webCache.size > 300) webCache.clear()
+                webCache[cacheKey] = out
+                return out
+            }
+        }
+        return emptyList()
+    }
 
     private data class UgcStream(
         val url: String,
@@ -819,9 +946,12 @@ class MovieBoxProvider : MainAPI() {
             val rawTitle = subject.optString("title").takeIf { it.isNotBlank() } ?: continue
             val baseTitle = stripLanguageTags(rawTitle)
             if (baseTitle.isBlank()) continue
+            // "Black Clover S1-S2" and "Black Clover [English]" are the same
+            // show; drop the season range before building the group key.
+            val groupTitle = SEASON_SUFFIX_REGEX.replace(baseTitle, "").trim()
             val year = YEAR_REGEX.find(subject.optString("releaseDate"))?.value.orEmpty()
             val seasonCount = subject.optInt("seNum", 0)
-            val key = "${titleKey(baseTitle)}|$year|$seasonCount"
+            val key = "${titleKey(groupTitle)}|$year|$seasonCount"
             groups.getOrPut(key) { mutableListOf() }.add(
                 SubjectCard(
                     subject = subject,
@@ -947,6 +1077,7 @@ class MovieBoxProvider : MainAPI() {
         )?.first ?: return emptyList()
         val data = json.optJSONObject("data") ?: return emptyList()
         val subject = data.optJSONObject("subject") ?: data
+        detailPathOf(subject).takeIf { it.isNotBlank() }?.let { detailPathCache[id] = it }
         val languages = dubLanguageNames(subject)
         dubCache[id] = languages
         return languages
@@ -1370,7 +1501,17 @@ class MovieBoxProvider : MainAPI() {
         private const val BROWSER_UA =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
                 "(KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
+        private const val WEB_UA =
+            "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 " +
+                "(KHTML, like Gecko) Chrome/154.0.0.0 Mobile Safari/537.36"
         private const val STREAM_REFERER = "https://h5.aoneroom.com/"
+
+        // Web player hosts that answer the H5 play API.
+        private val WEB_HOSTS = listOf(
+            "https://123moviesfree.club",
+            "https://netnaija.film",
+            "https://movieboxhd.net",
+        )
         private const val SECRET_B64 =
             "NzZpUmwwN3MweFNOOWpxbUVXQXQ3OUVCSlp1bElRSXNWNjRGWnIyTw=="
 
@@ -1578,6 +1719,10 @@ class MovieBoxProvider : MainAPI() {
         private val ugcCollectionCache = ConcurrentHashMap<String, List<UgcStream>>()
 
         private val ugcPageCache = ConcurrentHashMap<String, UgcPage>()
+
+        private val webCache = ConcurrentHashMap<String, List<WebStream>>()
+
+        private val detailPathCache = ConcurrentHashMap<String, String>()
 
         /** Stable for the process, like the token it is paired with. */
         private val deviceId by lazy {

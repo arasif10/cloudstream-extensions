@@ -1,5 +1,5 @@
 // Plugin version, bump for every release users should receive
-version = 2
+version = 3
 
 dependencies {
     // Full app API (Plugin.load(Context), openSettings) for the settings
